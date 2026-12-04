@@ -123,11 +123,13 @@ async def test_config_flow_rejects_reused_charger_controls(
     assert result["errors"] == {"base": "already_configured"}
 
 
+@pytest.mark.parametrize("full_solar_option", [None, "Full solar"])
 async def test_native_solar_options_are_validated(
     hass: HomeAssistant,
     config_entry: MockConfigEntry,
+    full_solar_option: str | None,
 ) -> None:
-    """A native solar mode needs two distinct options from the selected dropdown."""
+    """Off is required and the optional handoff value must differ from Off."""
     hass.states.async_set("select.charger_solar", "Off", {"options": ["Off", "Eco", "Full solar"]})
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
     result = await hass.config_entries.flow.async_configure(
@@ -136,8 +138,9 @@ async def test_native_solar_options_are_validated(
     solar = {
         **_pages(config_entry.options)[1],
         "native_solar_entity": "select.charger_solar",
-        "native_solar_option": "Full solar",
     }
+    if full_solar_option is not None:
+        solar["native_solar_option"] = full_solar_option
     result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input=solar)
     assert result["errors"] == {"base": "native_solar_incomplete"}
     solar["native_solar_off_option"] = "missing"
@@ -146,6 +149,11 @@ async def test_native_solar_options_are_validated(
     solar["native_solar_off_option"] = "Off"
     result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input=solar)
     assert result["step_id"] == "battery"
+    for page_input in _pages(config_entry.options)[2:]:
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input=page_input)
+    assert result["type"] == "create_entry"
+    assert result["options"]["native_solar_off_option"] == "Off"
+    assert result["options"].get("native_solar_option") == full_solar_option
 
 
 async def test_config_flow_rejects_invalid_battery_thresholds_on_the_battery_page(

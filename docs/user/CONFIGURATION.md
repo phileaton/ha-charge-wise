@@ -162,8 +162,12 @@ block forecast-managed charging. Manual override and off-peak charging are unaff
 
 ## Charger-managed solar charging
 
-On the Solar charging page, optionally select a charger solar-mode dropdown and enter its exact full-solar and off
-options. This supports dropdown controls, not on/off switches or vendor-specific actions. Charge Wise hands solar
+On the Solar charging page, optionally select a **Charger solar-mode dropdown** and enter its exact **Native solar off option**.
+Leave **Full-solar option** blank to keep charging under Charge Wise control. When Charge Wise requests charging, it
+waits for the dropdown to report the off option before starting the charger. While idle or disabled, Charge Wise
+leaves the dropdown alone. Leave all three fields blank if your charger has no compatible dropdown.
+
+Enter the exact **Full-solar option** to allow the charger to take over solar charging. Charge Wise hands solar
 control to the charger when EV-first sharing is inactive, or when the battery reaches 100%. The full-battery handoff
 continues until the battery drops below the configured release level (97% by default); battery-first can keep the
 handoff active. The full-battery hold survives a restart. Installations without a battery can also use this handoff.
@@ -180,10 +184,9 @@ charging and reports a control error. The Decision reason sensor can report `nat
 automations that assume an exhaustive list of its previous values. Mode confirmation depends on what the charger
 integration reports to Home Assistant, which may not immediately reflect the charger's physical state.
 
-Before removing or changing the native solar control, its option values, or the charger switch, turn off **Charging
-enabled** and wait for both the charger and native solar mode to report off. Charge Wise checks this before saving.
-When unloading the integration, it also waits for both controls to report off; if it cannot confirm that, unloading
-fails rather than abandoning the handoff.
+If you configured solar handoff, turn off **Charging enabled** and wait for both controls to report off before
+removing or changing the native solar control, its option values, or the charger switch. Charge Wise checks this
+before saving. Unloading also requires both controls to report off so the charger can release the handoff safely.
 
 ## Controller options
 

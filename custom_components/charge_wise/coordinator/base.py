@@ -141,6 +141,9 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
         """Initialize controller state from config-entry options."""
         self.entry = entry
         self.options = entry.options
+        self._native_solar_handoff = bool(
+            self.options.get(CONF_NATIVE_SOLAR_ENTITY) and self.options.get(CONF_NATIVE_SOLAR_OPTION)
+        )
         self.switches: dict[SwitchKey, bool] = {
             "enabled": False,
             "solar_enabled": False,
@@ -267,7 +270,7 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
                 energy_counter=bool(self.options.get(CONF_SOLAR_ENERGY_ENTITY)),
             )
             await self._async_anchor_accuracy_to_midnight()
-        if self.options.get(CONF_NATIVE_SOLAR_ENTITY):
+        if self._native_solar_handoff:
             stored_native = await self._native_battery_store.async_load()
             self._native_full_battery = bool(stored_native and stored_native.get("full") is True)
         self._restore_offpeak(await self._offpeak_store.async_load())
@@ -318,7 +321,7 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
     async def async_prepare_unload(self) -> bool:
         """Release native charger control before unloading an entry."""
         entity_id = self.options.get(CONF_NATIVE_SOLAR_ENTITY)
-        if not entity_id:
+        if not entity_id or not self._native_solar_handoff:
             return True
         self._unloading = True
         changed = asyncio.Event()
@@ -536,12 +539,12 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
                 self._native_full_battery = False
             elif battery_level >= 100:
                 self._native_full_battery = True
-        if self.options.get(CONF_NATIVE_SOLAR_ENTITY) and was_full != self._native_full_battery:
+        if self._native_solar_handoff and was_full != self._native_full_battery:
             await self._native_battery_store.async_save({"full": self._native_full_battery})
         settings = replace(
             settings,
             native_solar=bool(
-                self.options.get(CONF_NATIVE_SOLAR_ENTITY)
+                self._native_solar_handoff
                 and settings.solar_enabled
                 and (not ev_first_active or (battery_level is not None and self._native_full_battery))
             ),
@@ -556,9 +559,15 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
         decision = self.controller.evaluate(settings, readings, now)
         already_failed = self._startup.failed
         was_not_drawing = self._startup.not_drawing
+        native_solar_entity = self.options.get(CONF_NATIVE_SOLAR_ENTITY)
+        waiting_for_solar_off = (
+            native_solar_entity
+            and not self._native_solar_handoff
+            and not self.hass.states.is_state(native_solar_entity, self.options[CONF_NATIVE_SOLAR_OFF_OPTION])
+        )
         if self._startup.update(
             now,
-            requested=decision.charger_enabled,
+            requested=decision.charger_enabled and not waiting_for_solar_off,
             native_solar=decision.reason is ChargeWiseReason.NATIVE_SOLAR,
             target_a=decision.requested_current_a,
             observed_a=readings.current_target_a,
@@ -930,7 +939,7 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
     def native_control_released(self) -> bool:
         """Return whether the configured native control can safely be replaced or removed."""
         entity_id = self.options.get(CONF_NATIVE_SOLAR_ENTITY)
-        if not entity_id:
+        if not entity_id or not self._native_solar_handoff:
             return True
         native_state = self.hass.states.get(entity_id)
         charger_state = self.hass.states.get(self.options[CONF_CHARGER_SWITCH_ENTITY])
@@ -970,11 +979,14 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
         switch_entity = self.options[CONF_CHARGER_SWITCH_ENTITY]
         switch_state = self.hass.states.get(switch_entity)
 
-        if self.options.get(CONF_NATIVE_SOLAR_ENTITY):
+        if self.options.get(CONF_NATIVE_SOLAR_ENTITY) and (self._native_solar_handoff or decision.charger_enabled):
             native = decision.charger_enabled and decision.reason is ChargeWiseReason.NATIVE_SOLAR
             if not await self._async_set_native_solar(native):
                 return False
             switch_state = self.hass.states.get(switch_entity)
+        else:
+            self._last_native_command = None
+            self._native_stop_deadline = None
 
         if not decision.charger_enabled:
             if (switch_state is None or switch_state.state != STATE_OFF) and self._switch_command_due(False):

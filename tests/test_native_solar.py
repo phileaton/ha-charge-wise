@@ -83,7 +83,17 @@ class ChargerSolar(SelectEntity):
 
 
 @pytest.fixture
-async def native_entry(hass: HomeAssistant, config_entry: MockConfigEntry) -> tuple[MockConfigEntry, ChargerSolar]:
+def native_solar_handoff_option() -> str | None:
+    """Use full-solar handoff unless the test selects Off-only control."""
+    return "Full solar"
+
+
+@pytest.fixture
+async def native_entry(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    native_solar_handoff_option: str | None,
+) -> tuple[MockConfigEntry, ChargerSolar]:
     """Load real Charge Wise entities alongside controllable charger entities."""
     charger = ChargerSwitch()
     solar = ChargerSolar()
@@ -102,21 +112,20 @@ async def native_entry(hass: HomeAssistant, config_entry: MockConfigEntry) -> tu
         "sun.sun", "above_horizon", {"next_setting": (dt_util.utcnow() + timedelta(hours=6)).isoformat()}
     )
     config_entry.add_to_hass(hass)
-    hass.config_entries.async_update_entry(
-        config_entry,
-        options={
-            **config_entry.options,
-            "native_solar_entity": "select.charger_solar",
-            "native_solar_option": "Full solar",
-            "native_solar_off_option": "Off",
-            "native_solar_release_percent": 97,
-            "forecast_remaining_entity": "sensor.forecast_remaining",
-            "battery_level_entity": "sensor.battery_level",
-            "solar_power_entity": "sensor.solar_production",
-            "battery_capacity_kwh": 27,
-            "cooldown_s": 0,
-        },
-    )
+    options = {
+        **config_entry.options,
+        "native_solar_entity": "select.charger_solar",
+        "native_solar_off_option": "Off",
+        "native_solar_release_percent": 97,
+        "forecast_remaining_entity": "sensor.forecast_remaining",
+        "battery_level_entity": "sensor.battery_level",
+        "solar_power_entity": "sensor.solar_production",
+        "battery_capacity_kwh": 27,
+        "cooldown_s": 0,
+    }
+    if native_solar_handoff_option is not None:
+        options["native_solar_option"] = native_solar_handoff_option
+    hass.config_entries.async_update_entry(config_entry, options=options)
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await hass.async_block_till_done()
     return config_entry, solar
@@ -136,6 +145,64 @@ async def _switch(hass: HomeAssistant, entry: MockConfigEntry, key: str, on: boo
         blocking=True,
     )
     await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("native_solar_handoff_option", [None])
+async def test_off_only_waits_for_charger_to_leave_full_solar(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    native_entry: tuple[MockConfigEntry, ChargerSolar],
+) -> None:
+    """Charge Wise starts its own solar session only after the charger reports Off."""
+    entry, solar = native_entry
+    solar.confirm("Full solar")
+    await _switch(hass, entry, "enabled")
+    assert hass.states.get("select.charger_solar").state == "Full solar"
+    assert solar.commands == []
+
+    solar.delay = True
+    hass.states.async_set("sensor.grid_power", "-8000", {"unit_of_measurement": "W"})
+    await _switch(hass, entry, "solar_enabled")
+    assert solar.commands == []
+    freezer.tick(timedelta(seconds=61))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert solar.commands == ["Off"]
+    assert hass.states.get("switch.charger_enable").state == "off"
+
+    solar.confirm("Off")
+    await hass.async_block_till_done()
+    assert hass.states.get("switch.charger_enable").state == "on"
+    assert float(hass.states.get("number.current_limit").state) == 32
+    assert solar.commands == ["Off"]
+
+    await _switch(hass, entry, "enabled", on=False)
+    solar.confirm("Full solar")
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert solar.commands == ["Off"]
+
+
+@pytest.mark.parametrize("native_solar_handoff_option", [None])
+async def test_off_only_fails_closed_when_charger_does_not_confirm_off(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    native_entry: tuple[MockConfigEntry, ChargerSolar],
+) -> None:
+    """A timed-out Off command keeps the charger stopped and reports a control error."""
+    entry, solar = native_entry
+    solar.confirm("Full solar")
+    solar.delay = True
+    await _switch(hass, entry, "manual_override")
+    await _switch(hass, entry, "enabled")
+    assert solar.commands == ["Off"]
+
+    freezer.tick(timedelta(seconds=31))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get("switch.charger_enable").state == "off"
+    assert hass.states.get(_entity_id(hass, entry, "sensor", "decision_reason")).state == "control_failed"
+    assert solar.commands == ["Off"]
 
 
 async def test_native_solar_handoff_and_manual_override(

@@ -258,28 +258,25 @@ def validate_solar(
     current_entry_id: str | None = None,
     **_: Any,
 ) -> dict[str, str]:
-    """Validate the optional charger-managed solar control and its option values."""
-    keys = (CONF_NATIVE_SOLAR_ENTITY, CONF_NATIVE_SOLAR_OPTION, CONF_NATIVE_SOLAR_OFF_OPTION)
-    if not any(user_input.get(key) for key in keys):
+    """Validate the optional Off control and full-solar handoff option."""
+    entity_id = user_input.get(CONF_NATIVE_SOLAR_ENTITY)
+    solar_option = user_input.get(CONF_NATIVE_SOLAR_OPTION)
+    off_option = user_input.get(CONF_NATIVE_SOLAR_OFF_OPTION)
+    if not (entity_id or solar_option or off_option):
         return {}
-    if not all(user_input.get(key) for key in keys):
+    if not entity_id or not off_option:
         return {"base": "native_solar_incomplete"}
     if errors := _validate_entities(hass, user_input, {CONF_NATIVE_SOLAR_ENTITY: "select"}, required=True):
         return errors
-    registered = er.async_get(hass).async_get(user_input[CONF_NATIVE_SOLAR_ENTITY])
+    registered = er.async_get(hass).async_get(entity_id)
     if registered is not None and registered.platform == DOMAIN:
         return {"base": "invalid_entity"}
-    state = hass.states.get(user_input[CONF_NATIVE_SOLAR_ENTITY])
+    state = hass.states.get(entity_id)
     options = state.attributes.get("options", []) if state is not None else []
-    solar_option = user_input[CONF_NATIVE_SOLAR_OPTION]
-    off_option = user_input[CONF_NATIVE_SOLAR_OFF_OPTION]
-    if solar_option == off_option or solar_option not in options or off_option not in options:
+    if off_option not in options or (solar_option and (solar_option == off_option or solar_option not in options)):
         return {"base": "native_solar_invalid_options"}
     for entry in hass.config_entries.async_entries(DOMAIN):
-        if (
-            entry.entry_id != current_entry_id
-            and entry.options.get(CONF_NATIVE_SOLAR_ENTITY) == user_input[CONF_NATIVE_SOLAR_ENTITY]
-        ):
+        if entry.entry_id != current_entry_id and entry.options.get(CONF_NATIVE_SOLAR_ENTITY) == entity_id:
             return {"base": "already_configured"}
     return {}
 
