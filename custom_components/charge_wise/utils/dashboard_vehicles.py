@@ -124,6 +124,26 @@ def vehicle_cards(options: Mapping[str, Any], labels: Mapping[str, str]) -> list
                 "severity": {"red": 0, "yellow": 20, "green": 50},
             }
         ]
+        if asleep := vehicle.get("asleep_entity"):
+            battery = vehicle["battery_entity"]
+            gauge = contents.pop()
+            contents.extend(
+                [
+                    {
+                        "type": "conditional",
+                        "conditions": [{"condition": "numeric_state", "entity": battery, "above": -1}],
+                        "card": gauge,
+                    },
+                    {
+                        "type": "conditional",
+                        "conditions": [
+                            {"condition": "state", "entity": battery, "state": ["unknown", "unavailable"]},
+                            {"condition": "state", "entity": asleep, "state": "on"},
+                        ],
+                        "card": {"type": "markdown", "content": "**Tesla asleep**"},
+                    },
+                ]
+            )
         if readings:
             contents.append({"type": "markdown", "title": vehicle["name"], "content": "\n\n".join(readings)})
         if target := vehicle.get("charge_target_entity"):
