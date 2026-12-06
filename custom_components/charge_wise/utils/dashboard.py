@@ -8,7 +8,13 @@ restores one that the dashboard editor dropped from its own records.
 import logging
 from typing import Any
 
-from custom_components.charge_wise.const import CONF_CHARGER_POWER_ENTITY, CONF_SOLAR_POWER_ENTITY, DOMAIN, POWER_TO_W
+from custom_components.charge_wise.const import (
+    CONF_CHARGER_POWER_ENTITY,
+    CONF_SOLAR_POWER_ENTITY,
+    CONF_VEHICLES,
+    DOMAIN,
+    POWER_TO_W,
+)
 from custom_components.charge_wise.utils.dashboard_layout import build_view
 from homeassistant.components import frontend
 from homeassistant.components.lovelace.const import LOVELACE_DATA
@@ -89,13 +95,34 @@ def _power_scale_to_kw(hass: HomeAssistant, entity_id: str | None) -> float | No
     return factor / 1000
 
 
+def _vehicle_options(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
+    """Find each Tesla's sleep sensor on the device that provides its battery percentage."""
+    registry = er.async_get(hass)
+    vehicles = []
+    for configured in entry.options.get(CONF_VEHICLES, []):
+        vehicle = dict(configured)
+        battery = registry.async_get(vehicle["battery_entity"])
+        if battery and battery.platform == "tesla_custom" and battery.device_id:
+            for sensor in er.async_entries_for_device(registry, battery.device_id):
+                if (
+                    sensor.domain == "binary_sensor"
+                    and sensor.platform == battery.platform
+                    and sensor.unique_id.endswith("_asleep")
+                    and not sensor.disabled
+                ):
+                    vehicle["asleep_entity"] = sensor.entity_id
+                    break
+        vehicles.append(vehicle)
+    return {**entry.options, CONF_VEHICLES: vehicles}
+
+
 def build_config(hass: HomeAssistant, entry: ConfigEntry, vehicle_labels: dict[str, str]) -> dict[str, Any]:
     """Build the dashboard from the entities this entry registered."""
     ids = _entity_ids(hass, entry)
     view = build_view(
         entry.title,
         ids,
-        entry.options,
+        _vehicle_options(hass, entry),
         tuple(key for _, key in _CONTROLS),
         vehicle_labels=vehicle_labels,
         budget_in_kw=_budget_in_kw(hass, ids.get("available_solar_budget")),
