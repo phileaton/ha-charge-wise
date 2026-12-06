@@ -1,10 +1,13 @@
 """Verify startup failures through real entity services and timed state updates."""
 
+from unittest.mock import patch
+
 from freezegun.api import FrozenDateTimeFactory
 import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
+    mock_platform,
     setup_test_component_platform,
 )
 
@@ -12,6 +15,7 @@ from custom_components.charge_wise.const import DOMAIN
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 
@@ -57,8 +61,9 @@ class ChargerSwitch(SwitchEntity):
     _attr_unique_id = "startup_switch"
     _attr_is_on = False
 
-    def __init__(self) -> None:
+    def __init__(self, unique_id: str = "startup_switch") -> None:
         """Track commands without assuming a start draws power."""
+        self._attr_unique_id = unique_id
         self.starts = 0
         self.stops = 0
         self.delay = False
@@ -129,6 +134,167 @@ async def _advance(hass: HomeAssistant, freezer: FrozenDateTimeFactory, seconds:
     freezer.tick(seconds)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
+
+
+class StationMaximum(CurrentTarget):
+    """OCPP station ceiling already set to the requested amps."""
+
+    _attr_unique_id = "number.ocpp.garage.maximum_current"
+    _attr_native_value = 32
+
+
+class SessionCurrent(CurrentTarget):
+    """Simulate the OCPP slider's optimistic display and transaction-specific acceptance."""
+
+    _attr_name = "Renamed session limit"
+
+    def __init__(self, scope: str) -> None:
+        super().__init__()
+        self._attr_unique_id = f"number.ocpp.{scope}.session_current_limit"
+        self._attr_available = False
+        self._attr_extra_state_attributes = {}
+
+    def report(self, transaction: str, generation: int, confirmed: float | None = None) -> None:
+        self._attr_available = True
+        self._attr_extra_state_attributes = {
+            "transaction_id": transaction,
+            "charger_generation": generation,
+            "confirmed_current": confirmed,
+        }
+        self.async_write_ha_state()
+
+    async def async_set_native_value(self, value: float) -> None:
+        self.commands.append(value)
+        self._attr_native_value = value
+        if not self.delay:
+            self._attr_extra_state_attributes["confirmed_current"] = value
+        self.async_write_ha_state()
+
+
+@pytest.fixture
+async def ocpp_entry(
+    hass: HomeAssistant, config_entry: MockConfigEntry, request: pytest.FixtureRequest
+) -> tuple[MockConfigEntry, StationMaximum, SessionCurrent, ChargerSwitch]:
+    scope, direct = request.param
+    station = StationMaximum()
+    session = SessionCurrent(scope)
+    charger = ChargerSwitch(f"switch.ocpp.{scope}.charge_control")
+    hass.states.async_remove("number.current_limit")
+    hass.states.async_remove("switch.charger_enable")
+    for domain, entities in (("number", [station, session]), ("switch", [charger])):
+        mock_platform(hass, f"ocpp.{domain}", setup_test_component_platform(hass, domain, entities))
+        assert await async_setup_component(hass, domain, {domain: [{"platform": "ocpp"}]})
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry,
+        options={
+            **config_entry.options,
+            "current_target_entity": session.entity_id if direct else station.entity_id,
+            "cooldown_s": 0,
+        },
+    )
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    return config_entry, station, session, charger
+
+
+@pytest.mark.parametrize("ocpp_entry", [("garage", False), ("garage.conn2", False), ("garage", True)], indirect=True)
+async def test_each_ocpp_transaction_receives_the_requested_amps(
+    hass: HomeAssistant, ocpp_entry: tuple[MockConfigEntry, StationMaximum, SessionCurrent, ChargerSwitch]
+) -> None:
+    entry, station, session, charger = ocpp_entry
+    await _start(hass, entry)
+    assert charger.starts == 1
+    assert not session.commands
+    for count, (tx, generation) in enumerate([("a", 1), ("b", 1), ("b", 2)], start=1):
+        session.report(tx, generation, confirmed=32)
+        await hass.async_block_till_done()
+        assert session.commands == [32] * count
+        assert hass.states.get(_entity(hass, entry, "sensor", "controller_status")).state == "charging"
+    assert not station.commands
+
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": _entity(hass, entry, "number", "manual_current"), "value": 16},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert session.commands == [32, 32, 32, 16]
+    assert station.commands == ([] if session.entity_id == entry.options["current_target_entity"] else [16])
+
+
+@pytest.mark.parametrize("ocpp_entry", [("garage", False)], indirect=True)
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_session_requires_charger_acknowledgement(
+    hass: HomeAssistant,
+    ocpp_entry: tuple[MockConfigEntry, StationMaximum, SessionCurrent, ChargerSwitch],
+    freezer: FrozenDateTimeFactory,
+    acknowledged: bool,
+) -> None:
+    entry, station, session, charger = ocpp_entry
+    await _start(hass, entry)
+    session.delay = True
+    session.report("first", 1)
+    await hass.async_block_till_done()
+    status = _entity(hass, entry, "sensor", "controller_status")
+    assert float(hass.states.get(session.entity_id).state) == 32
+    assert hass.states.get(status).state == "waiting"
+    await _advance(hass, freezer, 10)
+    if acknowledged:
+        session.report("first", 1, confirmed=32)
+        await hass.async_block_till_done()
+    await _advance(hass, freezer, 21)
+    assert hass.states.get(status).state == ("charging" if acknowledged else "error")
+    assert hass.states.get(charger.entity_id).state == ("on" if acknowledged else "off")
+    assert session.commands == [32]
+    assert not station.commands
+
+
+@pytest.mark.parametrize("ocpp_entry", [("garage", False)], indirect=True)
+async def test_late_rejection_from_previous_transaction(
+    hass: HomeAssistant, ocpp_entry: tuple[MockConfigEntry, StationMaximum, SessionCurrent, ChargerSwitch]
+) -> None:
+    """A command that fails during rollover must not shut down the replacement."""
+    entry, _, session, charger = ocpp_entry
+    await _start(hass, entry)
+    send = session.async_set_native_value
+
+    async def rollover(amps: float) -> None:
+        if not session.commands:
+            session.commands.append(amps)
+            session.report("replacement", 2)
+            raise HomeAssistantError("Old transaction ended")
+        await send(amps)
+
+    with patch.object(session, "async_set_native_value", rollover):
+        session.report("first", 1)
+        await hass.async_block_till_done()
+    assert session.commands == [32, 32]
+    assert hass.states.get(_entity(hass, entry, "sensor", "controller_status")).state == "charging"
+    assert hass.states.get(charger.entity_id).state == "on"
+
+
+@pytest.mark.parametrize("ocpp_entry", [("garage", False)], indirect=True)
+async def test_replacement_does_not_inherit_a_pending_session_deadline(
+    hass: HomeAssistant,
+    ocpp_entry: tuple[MockConfigEntry, StationMaximum, SessionCurrent, ChargerSwitch],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    entry, _, session, _ = ocpp_entry
+    await _start(hass, entry)
+    session.delay = True
+    session.report("first", 1)
+    await hass.async_block_till_done()
+    await _advance(hass, freezer, 25)
+    session.report("next", 1)
+    await hass.async_block_till_done()
+    await _advance(hass, freezer, 10)
+    assert hass.states.get(_entity(hass, entry, "sensor", "controller_status")).state == "waiting"
+    session.report("next", 1, confirmed=32)
+    await hass.async_block_till_done()
+    assert session.commands == [32, 32]
+    assert hass.states.get(_entity(hass, entry, "sensor", "controller_status")).state == "charging"
 
 
 async def test_current_limit_requires_confirmation_and_latches_failure(

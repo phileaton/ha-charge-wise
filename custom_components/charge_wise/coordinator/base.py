@@ -71,6 +71,7 @@ from custom_components.charge_wise.const import (
     POWER_TO_W,
 )
 from custom_components.charge_wise.coordinator.data import ChargeWiseSnapshot
+from custom_components.charge_wise.coordinator.ocpp_session import OcppSessionLimit, session_limit_entity
 from custom_components.charge_wise.utils.charger_startup import COMMAND_CONFIRMATION, ChargeWiseStartupMonitor
 from custom_components.charge_wise.utils.charger_status import (
     ChargerObservation,
@@ -119,6 +120,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from custom_components.charge_wise.data import ChargeWiseConfigEntry
 
 _HOUSE_LOAD_SAVE_DELAY_S = 300
@@ -165,6 +168,8 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
         self._native_battery_store: Store[dict[str, bool]] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.native_solar")
         self._startup = ChargeWiseStartupMonitor()
         self._last_current_command: tuple[float, datetime] | None = None
+        self._session_limit: OcppSessionLimit | None = None
+        self._session_unsub: Callable[[], None] | None = None
         self._unloading = False
         self.battery_configured = bool(self.options.get(CONF_BATTERY_POWER_ENTITY))
         self.ev_connected_configured = bool(charger_status_source(self.options))
@@ -276,7 +281,32 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
             entity_ids,
             self._handle_state_change,
         )
+        self.entry.async_on_unload(
+            self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._handle_registry_change)
+        )
+        self._bind_session_limit()
         await self._async_evaluate()
+
+    @callback
+    def _handle_registry_change(self, event: Event[er.EventEntityRegistryUpdatedData]) -> None:
+        """Follow the OCPP number when its platform loads later or the user renames it."""
+        if event.data["entity_id"].startswith(("number.", "switch.")) and self._bind_session_limit():
+            self.entry.async_create_task(self.hass, self._async_evaluate(), "Charge Wise session limit update")
+
+    @callback
+    def _bind_session_limit(self) -> bool:
+        entity_id = session_limit_entity(
+            self.hass, self.options[CONF_CURRENT_TARGET_ENTITY], self.options[CONF_CHARGER_SWITCH_ENTITY]
+        )
+        if entity_id == (self._session_limit.entity_id if self._session_limit else None):
+            return False
+        if self._session_unsub:
+            self._session_unsub()
+            self._session_unsub = None
+        self._session_limit = OcppSessionLimit(self.hass, entity_id) if entity_id else None
+        if entity_id and entity_id != self.options[CONF_CURRENT_TARGET_ENTITY]:
+            self._session_unsub = async_track_state_change_event(self.hass, entity_id, self._handle_state_change)
+        return True
 
     async def _async_anchor_accuracy_to_midnight(self) -> None:
         """Start today's accuracy from the energy counter's recorded value at midnight, when it is known."""
@@ -307,6 +337,9 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
 
     async def async_stop(self) -> None:
         """Remove state and timer subscriptions."""
+        if self._session_unsub:
+            self._session_unsub()
+            self._session_unsub = None
         if self._state_unsub is not None:
             self._state_unsub()
             self._state_unsub = None
@@ -554,6 +587,19 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
             battery_reserve_w=ev_first_result.battery_reserve_w if ev_first_result else None,
         )
         decision = self.controller.evaluate(settings, readings, now)
+        session = self._transaction_limit
+        if (
+            session
+            and session.retire_pending_request()
+            and (
+                session.entity_id == self.options[CONF_CURRENT_TARGET_ENTITY]
+                or (
+                    readings.current_target_a is not None
+                    and isclose(readings.current_target_a, decision.requested_current_a, abs_tol=0.01)
+                )
+            )
+        ):
+            self._startup.current_deadline = None
         already_failed = self._startup.failed
         was_not_drawing = self._startup.not_drawing
         if self._startup.update(
@@ -561,7 +607,7 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
             requested=decision.charger_enabled,
             native_solar=decision.reason is ChargeWiseReason.NATIVE_SOLAR,
             target_a=decision.requested_current_a,
-            observed_a=readings.current_target_a,
+            observed_a=self._confirmed_current(decision.requested_current_a),
             switch_on=readings.charger_enabled,
             charging=self.charger_observation.charging,
             session=self.charger_observation.session,
@@ -588,10 +634,10 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
             applied = await self._async_apply_decision(decision)
             self._startup.confirm_commands(
                 target_a=decision.requested_current_a,
-                observed_a=self._number_value(self.options[CONF_CURRENT_TARGET_ENTITY]),
+                observed_a=self._confirmed_current(decision.requested_current_a),
                 switch_on=self._entity_is_on(self.options[CONF_CHARGER_SWITCH_ENTITY]),
             )
-        except HomeAssistantError:
+        except HomeAssistantError, TimeoutError:
             self._startup.fail()
             self._last_native_current_command = None
             LOGGER.exception("Failed to apply charger control decision")
@@ -977,6 +1023,8 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
             switch_state = self.hass.states.get(switch_entity)
 
         if not decision.charger_enabled:
+            if self._session_limit:
+                self._session_limit.reset()
             if (switch_state is None or switch_state.state != STATE_OFF) and self._switch_command_due(False):
                 await self.hass.services.async_call(
                     "switch",
@@ -986,46 +1034,31 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
                 )
             return True
 
+        ready = True
         if decision.reason is not ChargeWiseReason.NATIVE_SOLAR:
             current_entity = self.options[CONF_CURRENT_TARGET_ENTITY]
-            current_state = self._number_value(current_entity)
-            current_object = self.hass.states.get(current_entity)
-            current_unavailable = current_object is None or current_object.state == STATE_UNAVAILABLE
-            registered = er.async_get(self.hass).async_get(current_entity)
-            ocpp_session = self.charger_observation.profile == "ocpp" or (
-                registered is not None and registered.platform == "ocpp"
-            )
-            if current_unavailable and not ocpp_session:
-                if self._entity_is_on(switch_entity):
-                    await self._async_fail_safe()
-                return False
-            if not current_unavailable and (
-                current_state is None or not isclose(current_state, decision.requested_current_a, abs_tol=0.01)
-            ):
-                now = dt_util.utcnow()
-                command = self._last_current_command
-                if (
-                    command is None
-                    or command[0] != decision.requested_current_a
-                    or now - command[1] >= COMMAND_CONFIRMATION
-                ):
-                    self._last_current_command = (decision.requested_current_a, now)
-                    self._startup.current_requested(now)
-                    await self.hass.services.async_call(
-                        "number",
-                        "set_value",
-                        {ATTR_ENTITY_ID: current_entity, "value": decision.requested_current_a},
-                        blocking=True,
-                    )
-                confirmed = self._number_value(current_entity)
-                if confirmed is None or not isclose(confirmed, decision.requested_current_a, abs_tol=0.01):
+            session = self._transaction_limit
+            if session is None or session.entity_id != current_entity:
+                state = self.hass.states.get(current_entity)
+                if state is None or state.state == STATE_UNAVAILABLE:
+                    registered = er.async_get(self.hass).async_get(current_entity)
+                    if self.charger_observation.profile != "ocpp" and not (
+                        registered and registered.platform == "ocpp"
+                    ):
+                        if self._entity_is_on(switch_entity):
+                            await self._async_fail_safe()
+                        return False
+                    ready = False
+                elif not await self._async_set_current_target(current_entity, decision.requested_current_a):
                     if self._entity_is_on(switch_entity):
                         await self._async_fail_safe()
                     return False
-            if not current_unavailable:
-                self._last_current_command = None
+            if session and not await session.async_apply(decision.requested_current_a):
+                if session.transaction is not None:
+                    return False
+                ready = False
 
-        if (switch_state is None or switch_state.state != STATE_ON) and self._switch_command_due(True):
+        if not self._entity_is_on(switch_entity) and self._switch_command_due(True):
             if decision.reason is not ChargeWiseReason.NATIVE_SOLAR:
                 self._startup.start_requested(dt_util.utcnow())
             await self.hass.services.async_call(
@@ -1034,7 +1067,35 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
                 {ATTR_ENTITY_ID: switch_entity},
                 blocking=True,
             )
-        return not current_unavailable if decision.reason is not ChargeWiseReason.NATIVE_SOLAR else True
+        return ready
+
+    @property
+    def _transaction_limit(self) -> OcppSessionLimit | None:
+        session = self._session_limit
+        return session if session and session.transaction_bound else None
+
+    def _confirmed_current(self, amps: float) -> float | None:
+        session = self._transaction_limit
+        if session and not session.confirmed(amps):
+            return None
+        return self._number_value(self.options[CONF_CURRENT_TARGET_ENTITY])
+
+    async def _async_set_current_target(self, entity_id: str, amps: float) -> bool:
+        current = self._number_value(entity_id)
+        if current is None or not isclose(current, amps, abs_tol=0.01):
+            now = dt_util.utcnow()
+            command = self._last_current_command
+            if command is None or command[0] != amps or now - command[1] >= COMMAND_CONFIRMATION:
+                self._last_current_command = (amps, now)
+                self._startup.current_requested(now)
+                await self.hass.services.async_call(
+                    "number", "set_value", {ATTR_ENTITY_ID: entity_id, "value": amps}, blocking=True
+                )
+            current = self._number_value(entity_id)
+            if current is None or not isclose(current, amps, abs_tol=0.01):
+                return False
+        self._last_current_command = None
+        return True
 
     async def _async_set_native_solar(self, enabled: bool) -> bool:
         """Stop the charger while changing ownership, then wait for the mode to be confirmed."""
@@ -1168,7 +1229,7 @@ class ChargeWiseDataUpdateCoordinator(DataUpdateCoordinator[ChargeWiseSnapshot])
                 {ATTR_ENTITY_ID: switch_entity},
                 blocking=True,
             )
-        except HomeAssistantError:
+        except HomeAssistantError, TimeoutError:
             LOGGER.exception("Failed to disable charger after a control error")
 
     def _schedule_timer(self, decision: ControllerDecision) -> None:
