@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # script/type-check: Run type checking tools
 #
@@ -20,8 +20,11 @@ cd "$SCRIPT_DIR/.."
 source "$SCRIPT_DIR/.lib/output.sh"
 # shellcheck source=script/.lib/integration.sh
 source "$SCRIPT_DIR/.lib/integration.sh"
+# shellcheck source=script/.lib/ha_envs.sh
+source "$SCRIPT_DIR/.lib/ha_envs.sh"
 
 activate_venv
+ha_envs_require_minimum
 
 run_hook "type-check" "pre"
 
@@ -33,9 +36,7 @@ if ! command -v pyright >/dev/null 2>&1; then
 fi
 
 PYRIGHT_PATHS=("$INTEGRATION_PATH")
-if [[ -f script/.lib/architecture_check.py ]]; then
-    PYRIGHT_PATHS+=(script/.lib/architecture_check.py)
-fi
+PYRIGHT_PATHS+=(script/.lib/)
 if [[ -d script/tests ]]; then
     PYRIGHT_PATHS+=(script/tests/)
 fi
